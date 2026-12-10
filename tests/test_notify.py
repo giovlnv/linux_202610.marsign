@@ -25,6 +25,15 @@ class NotifyTest(unittest.TestCase):
         self.assertEqual(title, "Marsign: iPhone not reachable")
         self.assertIn("Familiar (until 22/11, 1.5 days left)", body)
 
+    def test_unreachable_close_to_expiry_says_how_to_re_sign_away(self):
+        title, body = notify.message(unreachable=[("Familiar", "until 22/11, 1.5 days left")], days_left=1.5)
+        self.assertEqual(title, "Marsign: apps stop opening soon")
+        self.assertIn("marsbook over USB", body)
+
+    def test_unreachable_with_time_left_is_not_urgent(self):
+        title, _ = notify.message(unreachable=[("Familiar", "until 25/11, 4.0 days left")], days_left=4)
+        self.assertEqual(title, "Marsign: iPhone not reachable")
+
     def test_send_without_webhook_does_nothing(self):
         with mock.patch.dict(os.environ, {"MARSIGN_HA_WEBHOOK": ""}), mock.patch("requests.post") as post:
             self.assertFalse(notify.send("t", "m"))

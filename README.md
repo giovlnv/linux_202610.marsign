@@ -17,7 +17,7 @@ Run as `.venv/bin/python marsign.py <command>`.
     login                    sign in with your Apple ID (password kept in the keyring unless --no-save)
     install app.ipa          sign with your Apple ID, install, and remember it for refresh
     status                   apps installed through Marsign, until when, and days left
-    refresh [--force]        re-sign apps with 2 days or less left
+    refresh [--force]        re-sign apps with 3 days or less left
     pair-wifi                create the Wi-Fi pairing record (once, iPhone on USB)
     import-pairing FILE --host NAME   use a Wi-Fi pairing record made on machine NAME
     save-password            save the Apple ID password for the daily check (systemd-creds)
@@ -47,6 +47,19 @@ The iPhone only accepts the record from the hostname that paired it, so Marsign 
 another machine.
 
 The record gives full access to the iPhone: keep it private and never commit it.
+
+## Away from home
+
+ares can't re-sign over Tailscale. Checked 2026-12-10 with the iPhone on mobile data and Tailscale on:
+its Tailscale address answers only on Tailscale's own ports, and no RemotePairing service. iOS offers
+RemotePairing on Wi-Fi only, so knowing the port wouldn't help.
+
+The daily check starts trying 3 days before a signature runs out. While the iPhone can't be reached,
+the notification says so. With 2 days or less left it becomes "apps stop opening soon" and gives the
+way out: plug the iPhone into the marsbook over USB and run `marsign.py refresh` there. For that, the
+marsbook needs a copy of ares's data folder (`/srv/config/marsign`, same certificate and Apple
+session). Never a fresh login: that would revoke the certificate the apps are signed with. Copy the
+folder back to ares afterwards, so `apps.json` has the new expiry dates.
 
 ## ares
 

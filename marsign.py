@@ -207,7 +207,8 @@ async def cmd_refresh(args):
     try:
         resigned, failed = await refresh(due, args.udid)
     except device.DeviceNotFound:
-        notify.report(unreachable=[(e["name"], registry.describe(e)) for e in due.values()])
+        notify.report(unreachable=[(e["name"], registry.describe(e)) for e in due.values()],
+                      days_left=min(registry.days_left(e) for e in due.values()))
         raise
     except Exception as e:
         notify.report(failed=[f"{type(e).__name__}: {e}"])
@@ -278,7 +279,7 @@ async def cmd_schedule(args):
     sudo_write(UNIT_DIR / f"{SERVICE}.timer", timer)
     subprocess.run(["sudo", "systemctl", "daemon-reload"], check=True)
     subprocess.run(["sudo", "systemctl", "enable", "--now", f"{SERVICE}.timer"], check=True)
-    print(f"Scheduled daily at {args.time}; apps are re-signed when 2 days or less remain.")
+    print(f"Scheduled daily at {args.time}; apps are re-signed when 3 days or less remain.")
     print(f"Log: journalctl -u {SERVICE}")
 
 
@@ -319,7 +320,7 @@ def build_parser():
     signing_args(install)
     sub.add_parser("status", help="show apps installed through Marsign and days left")
     refresh_cmd = sub.add_parser("refresh", help="re-sign and reinstall apps close to expiring")
-    refresh_cmd.add_argument("--days", type=float, default=2, help="refresh apps with this many days left or fewer")
+    refresh_cmd.add_argument("--days", type=float, default=3, help="refresh apps with this many days left or fewer")
     refresh_cmd.add_argument("--force", action="store_true", help="refresh every app now")
 
     sub.add_parser("pair-wifi", help="create the Wi-Fi pairing record (once, over USB)")
