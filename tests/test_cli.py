@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from argparse import Namespace
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest import mock
 
 import marsign
@@ -18,13 +19,16 @@ class UninstallTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.env = mock.patch.dict(os.environ, {"MARSIGN_DATA": self.tmp.name})
         self.env.start()
+        self.home = mock.patch("registry.get_home_folder", return_value=Path(self.tmp.name))
+        self.home.start()
 
     def tearDown(self):
+        self.home.stop()
         self.env.stop()
         self.tmp.cleanup()
 
     def run_uninstall(self, yes=False, tty=False, answer=""):
-        args = Namespace(bundle_id="com.x.app", yes=yes, udid=None)
+        args = Namespace(bundle_id="com.x.app", yes=yes, udid=None, device="mars")
         with mock.patch("sys.stdin", io.StringIO(answer)), mock.patch("sys.stdin.isatty", return_value=tty), \
                 mock.patch("builtins.input", return_value=answer), mock.patch("device.connect") as connect:
             try:
@@ -49,18 +53,23 @@ class OutputTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.env = mock.patch.dict(os.environ, {"MARSIGN_DATA": self.tmp.name, "MARSIGN_HA_WEBHOOK": ""})
         self.env.start()
+        self.home = mock.patch("registry.get_home_folder", return_value=Path(self.tmp.name))
+        self.home.start()
 
     def tearDown(self):
+        self.home.stop()
         self.env.stop()
         self.tmp.cleanup()
 
-    def save_apps(self, **days_left):
+    def save_apps(self, device="mars", **days_left):
         now = datetime.now(timezone.utc)
         apps = {f"com.x.{name.lower()}": {"name": name, "version": "1.0", "ipa": "ipas/x.ipa",
                                            "expires": (now + timedelta(days=d, hours=1)).isoformat()}
                 for name, d in days_left.items()}
-        with open(os.path.join(self.tmp.name, "apps.json"), "w") as f:
-            json.dump(apps, f)
+        path = Path(self.tmp.name) / "devices.json"
+        devices = json.loads(path.read_text()) if path.exists() else {}
+        devices[device] = {"udid": f"udid-{device}", "host": None, "apps": apps}
+        path.write_text(json.dumps(devices))
 
     def output(self, command, args):
         out = io.StringIO()
@@ -78,15 +87,59 @@ class OutputTest(unittest.TestCase):
 
     def test_status_columns_line_up(self):
         self.save_apps(Familiar=5, Athena=3)
-        lines = self.output(marsign.cmd_status, Namespace())
+        lines = self.output(marsign.cmd_status, Namespace(device=None))
         self.assertEqual(len(lines), 2)
         self.assertEqual(lines[0].index("until"), lines[1].index("until"))
         self.assertEqual(lines[0].index("com.x."), lines[1].index("com.x."))
 
     def test_refresh_nothing_due_singular_day(self):
         self.save_apps(Athena=3)
-        lines = self.output(marsign.cmd_refresh, Namespace(force=False, days=1.0, udid=None))
+        lines = self.output(marsign.cmd_refresh, Namespace(force=False, days=1.0, udid=None, device=None))
         self.assertTrue(lines[-1].endswith("re-signed at 1 day or less"), lines[-1])
+        self.assertNotIn("mars", "".join(lines))
+
+    def test_status_names_devices_once_there_are_two(self):
+        self.save_apps(Familiar=5)
+        self.save_apps(device="giuliana", Familiar=2)
+        lines = self.output(marsign.cmd_status, Namespace(device=None))
+        self.assertEqual([l.split()[0] for l in lines], ["mars:", "giuliana:"])
+        self.assertEqual(self.output(marsign.cmd_status, Namespace(device="giuliana"))[0].split()[0], "giuliana:")
+
+    def test_refresh_walks_every_device_and_reports_the_unreachable_one(self):
+        import device
+        self.save_apps(Familiar=1)
+        self.save_apps(device="giuliana", Familiar=1)
+        reached = []
+
+        @contextlib.asynccontextmanager
+        async def connect(udid, host):
+            if udid == "udid-giuliana":
+                raise device.DeviceNotFound("iPhone not found on Wi-Fi.")
+            reached.append(udid)
+            yield mock.Mock(get_value=mock.AsyncMock(return_value=udid))
+
+        async def sign_and_push(dev, ipa, name):
+            return {"expires": datetime.now(timezone.utc) + timedelta(days=7)}
+
+        Path(self.tmp.name, "ipas").mkdir()
+        Path(self.tmp.name, "ipas", "x.ipa").write_bytes(b"ipa")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch("device.connect", connect), \
+                mock.patch("marsign.sign_and_push", sign_and_push), mock.patch("notify.send") as send, \
+                mock.patch.dict(os.environ, {"MARSIGN_HA_WEBHOOK": "http://ha"}):
+            with self.assertRaises(SystemExit) as exit:
+                asyncio.run(marsign.cmd_refresh(Namespace(force=False, days=3.0, udid=None, device=None)))
+        self.assertEqual(reached, ["udid-mars"])
+        self.assertIn("giuliana: iPhone not found", str(exit.exception.code))
+        titles = [c.args[0] for c in send.call_args_list]
+        self.assertEqual(titles, ["Marsign (mars): apps re-signed", "Marsign (giuliana): apps stop opening soon"])
+        self.assertIn("giuliana's iPhone", send.call_args_list[1].args[1])
+
+    def test_unknown_device_is_named(self):
+        self.save_apps(Familiar=5)
+        with self.assertRaises(SystemExit) as exit:
+            asyncio.run(marsign.cmd_status(Namespace(device="giulana")))
+        self.assertIn("Known: mars", str(exit.exception.code))
 
     def test_help_uses_the_script_name_and_puts_everyday_commands_first(self):
         parser = marsign.build_parser()

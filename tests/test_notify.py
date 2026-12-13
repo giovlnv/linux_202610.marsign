@@ -34,6 +34,13 @@ class NotifyTest(unittest.TestCase):
         title, _ = notify.message(unreachable=[("Familiar", "until 25/11, 4.0 days left")], days_left=4)
         self.assertEqual(title, "Marsign: iPhone not reachable")
 
+    def test_names_the_device_once_there_are_several(self):
+        title, body = notify.message(unreachable=[("Familiar", "until 22/11, 1.5 days left")], days_left=1.5,
+                                     device="giuliana")
+        self.assertEqual(title, "Marsign (giuliana): apps stop opening soon")
+        self.assertIn("Couldn't reach giuliana's iPhone", body)
+        self.assertIn("marsign.py refresh --device giuliana", body)
+
     def test_send_without_webhook_does_nothing(self):
         with mock.patch.dict(os.environ, {"MARSIGN_HA_WEBHOOK": ""}), mock.patch("requests.post") as post:
             self.assertFalse(notify.send("t", "m"))
