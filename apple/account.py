@@ -33,7 +33,9 @@ def _session_file():
 
 def _http(method, url, headers, data=None):
     # Apple's sign-in edge returns HTML 503 on reused connections, so every call gets a fresh one.
-    for _ in range(2):
+    for attempt in range(12):
+        if attempt:
+            time.sleep(1)
         with requests.Session() as s:
             r = s.request(method, url, headers={**headers, "Connection": "close"},
                           data=data, timeout=30, verify=ca_bundle())
