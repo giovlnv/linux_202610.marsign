@@ -240,8 +240,19 @@ def login(email, password, ask_code, save_password=False):
     session = {"email": email, "adsid": spd["adsid"], "token": token, "expiry": expiry}
     _session_file().write_text(json.dumps(session))
     if save_password:
-        keyring.set_password(KEYRING_SERVICE, email, password)
+        try:
+            keyring.set_password(KEYRING_SERVICE, email, password)
+        except keyring.errors.KeyringError:
+            print("Password not saved: no keyring on this machine (the sign-in still worked)")
     return session
+
+
+def saved_email():
+    path = _session_file()
+    try:
+        return json.loads(path.read_text()).get("email") if path.exists() else None
+    except ValueError:
+        return None
 
 
 def _expired(data):

@@ -108,7 +108,10 @@ async def cmd_apps(args):
 
 
 async def cmd_login(args):
-    email = args.email or input("Apple ID: ").strip()
+    saved = None if args.email else account.saved_email()
+    if saved:
+        print(f"Apple ID: {saved}")
+    email = args.email or saved or input("Apple ID: ").strip()
     note = "not saved" if args.no_save else "saved in the system keyring"
     password = getpass.getpass(f"Password ({note}): ")
     s = account.login(email, password, lambda prompt: input(prompt).strip(), save_password=not args.no_save)
@@ -387,7 +390,7 @@ def build_parser():
                        f"iPhone by name, e.g. giuliana (default: {registry.DEFAULT_DEVICE})")
 
     login = sub.add_parser("login", help="sign in with your Apple ID")
-    login.add_argument("email", nargs="?", help="Apple ID email (asked when left out)")
+    login.add_argument("email", nargs="?", help="Apple ID email (default: the last one signed in, else asked)")
     login.add_argument("--no-save", action="store_true", help="don't save the password in the keyring")
     install = sub.add_parser("install", help="sign with your Apple ID and install an .ipa")
     install.add_argument("ipa", help=".ipa file to install")

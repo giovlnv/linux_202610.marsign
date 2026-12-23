@@ -13,11 +13,14 @@ Day to day it runs on ares: a systemd timer re-signs the apps over Wi-Fi and Hom
 
 ## Commands
 
-Run as `.venv/bin/python marsign.py <command>`. `--device NAME` picks the iPhone for install, apps,
+Run as `.venv/bin/python marsign.py <command>`. Settings in the data folder's `env` file
+(`MARSIGN_ANISETTE`, `MARSIGN_HA_WEBHOOK`) are read by every command, like the timer; variables set in the
+shell win. `--device NAME` picks the iPhone for install, apps,
 uninstall, pair-wifi and import-pairing (default `mars`), and limits status and refresh to one
 iPhone (default: all of them).
 
-    login                    sign in with your Apple ID (password kept in the keyring unless --no-save)
+    login                    sign in with your Apple ID (asks only the password after the first time;
+                             password kept in the keyring, when there is one, unless --no-save)
     install app.ipa          sign with your Apple ID, install, and remember it for refresh
     status                   apps installed through Marsign, until when, and days left
     refresh [--force]        re-sign apps with 3 days or less left, on every iPhone
