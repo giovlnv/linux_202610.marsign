@@ -1,26 +1,36 @@
-import os
-import platform
+import asyncio
 import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
+
+import device
 
 
-class PairingHostTest(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        os.environ["MARSIGN_DATA"] = self.tmp.name
-        import device
-        self.device = device
+class ImportPairingTest(unittest.TestCase):
+    def test_copies_the_record_and_returns_its_udid(self):
+        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as home, \
+                mock.patch("device.get_home_folder", return_value=Path(home)):
+            record = Path(src) / "remote_0000-ABC.plist"
+            record.write_bytes(b"plist")
+            target, udid = device.import_pairing(record)
+            self.assertEqual(udid, "0000-ABC")
+            self.assertEqual(target, Path(home) / "remote_0000-ABC.plist")
+            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
 
-    def tearDown(self):
-        os.environ.pop("MARSIGN_DATA")
-        self.tmp.cleanup()
+    def test_rejects_other_files(self):
+        with self.assertRaises(ValueError):
+            device.import_pairing("/tmp/notes.plist")
 
-    def test_defaults_to_this_machine(self):
-        self.assertEqual(self.device.pairing_host(), platform.node())
 
-    def test_saved_host_is_used(self):
-        self.device.save_pairing_host("mars-marsbook")
-        self.assertEqual(self.device.pairing_host(), "mars-marsbook")
+class PairWifiTest(unittest.TestCase):
+    def test_skips_phones_that_belong_to_another_device(self):
+        plugged = [mock.Mock(is_usb=True, serial="MARS")]
+        with mock.patch("device.usb_devices", mock.AsyncMock(return_value=plugged)), \
+                mock.patch("device.create_using_usbmux") as lockdown:
+            with self.assertRaises(device.DeviceNotFound):
+                asyncio.run(device.pair_wifi(others=["MARS"]))
+        lockdown.assert_not_called()
 
 
 if __name__ == "__main__":

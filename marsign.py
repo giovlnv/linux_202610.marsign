@@ -1,10 +1,12 @@
 import argparse
 import asyncio
 import getpass
+import platform
 import shutil
 import subprocess
 import sys
 import tempfile
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -39,7 +41,17 @@ async def describe(dev, connection):
     name = await dev.get_value(key="DeviceName")
     version = await dev.get_value(key="ProductVersion")
     udid = await dev.get_value(key="UniqueDeviceID")
-    print(f"{name}  iOS {version}  [{connection}]  {udid}")
+    known = next((n for n, d in registry.load().items() if d.get("udid") == udid), None)
+    print(f"{name}  iOS {version}  [{connection}]  {udid}" + (f"  ({known})" if known else ""))
+
+
+def several_devices():
+    return len(registry.load()) > 1
+
+
+def label(name):
+    """Device name in front of output lines, only once there is more than one device."""
+    return f"{name}: " if several_devices() else ""
 
 
 async def cmd_devices(args):
@@ -50,13 +62,41 @@ async def cmd_devices(args):
             await describe(lockdown, "USB")
         finally:
             await lockdown.close()
-    if not usb:
-        async with device.wifi(args.udid) as rsd:
+    if usb:
+        return
+    known = registry.load()
+    if args.udid or len(known) <= 1:
+        entry = next(iter(known.values()), {})
+        async with device.wifi(args.udid or entry.get("udid"), entry.get("host")) as rsd:
             await describe(rsd, "Wi-Fi")
+        return
+    for name, entry in known.items():
+        try:
+            async with device.wifi(entry.get("udid"), entry.get("host")) as rsd:
+                await describe(rsd, "Wi-Fi")
+        except device.DeviceNotFound as e:
+            print(f"{name}: {e}")
+
+
+@asynccontextmanager
+async def connect(args, name):
+    """The phone of device NAME, over USB or Wi-Fi; a phone not seen before is remembered under NAME."""
+    entry = registry.device(name) or {}
+    known = entry.get("udid")
+    try:
+        async with device.connect(args.udid or known, entry.get("host")) as dev:
+            udid = await dev.get_value(key="UniqueDeviceID")
+            if known and udid != known:
+                raise ValueError(f"That iPhone ({udid}) isn't {name} ({known}).")
+            if not known:
+                registry.update_device(name, udid=udid)
+            yield dev
+    except device.DeviceNotFound as e:
+        raise device.DeviceNotFound(f"{label(name)}{e}") from None
 
 
 async def cmd_apps(args):
-    async with device.connect(args.udid) as dev:
+    async with connect(args, args.device) as dev:
         async with InstallationProxyService(lockdown=dev) as proxy:
             apps = await proxy.get_apps(application_type="User")
     if not apps:
@@ -68,7 +108,10 @@ async def cmd_apps(args):
 
 
 async def cmd_login(args):
-    email = args.email or input("Apple ID: ").strip()
+    saved = None if args.email else account.saved_email()
+    if saved:
+        print(f"Apple ID: {saved}")
+    email = args.email or saved or input("Apple ID: ").strip()
     note = "not saved" if args.no_save else "saved in the system keyring"
     password = getpass.getpass(f"Password ({note}): ")
     s = account.login(email, password, lambda prompt: input(prompt).strip(), save_password=not args.no_save)
@@ -127,7 +170,7 @@ async def push(dev, signed):
         await proxy.install_from_local(signed)
 
 
-async def sign_and_push(dev, ipa):
+async def sign_and_push(dev, ipa, name):
     app = signer.ipa_info(ipa)
     device_name = await dev.get_value(key="DeviceName")
     udid = await dev.get_value(key="UniqueDeviceID")
@@ -139,98 +182,128 @@ async def sign_and_push(dev, ipa):
     print(f"Signed {info['bundle_id']} (until {registry.until(info['expires'])})")
     await push(dev, signed)
     signed.unlink(missing_ok=True)
-    registry.record(ipa, app, info["bundle_id"], info["expires"])
+    registry.record(name, ipa, app, info["bundle_id"], info["expires"])
     print(f"Installed {app['name']}")
     return info
 
 
 async def cmd_install(args):
     ipa = check_ipa(args.ipa)
-    async with device.connect(args.udid) as dev:
+    async with connect(args, args.device) as dev:
         if args.unsigned_ok or args.p12 or args.profile:
             await push(dev, ipa if args.unsigned_ok else manual_sign(args, ipa))
             print(f"Installed {ipa.name}")
         else:
-            await sign_and_push(dev, ipa)
+            await sign_and_push(dev, ipa, args.device)
+
+
+def device_flag(name):
+    return "" if name == registry.DEFAULT_DEVICE else f" --device {name}"
 
 
 async def cmd_pair_wifi(args):
-    record = await device.pair_wifi(args.udid)
-    print(f"Wi-Fi pairing record: {record}")
-    print(f"Copy it to the machine that re-signs and run: marsign.py import-pairing <file> --host {device.pairing_host()}")
+    known = registry.load()
+    others = [d["udid"] for n, d in known.items() if n != args.device and d.get("udid")]
+    record, udid = await device.pair_wifi(args.udid or known.get(args.device, {}).get("udid"), others)
+    host = platform.node()
+    registry.update_device(args.device, udid=udid, host=host)
+    print(f"Wi-Fi pairing record for {args.device}: {record}")
+    print("It gives full access to this iPhone; keep it private.")
+    print(f"Copy it to the machine that re-signs and run: marsign.py import-pairing <file>{device_flag(args.device)} --host {host}")
 
 
 async def cmd_import_pairing(args):
-    print(f"Imported to {device.import_pairing(args.record, args.host)}")
-    print(f"Connecting as {device.pairing_host()}")
+    target, udid = device.import_pairing(args.record)
+    entry = registry.update_device(args.device, udid=udid, host=args.host)
+    print(f"Imported to {target} for {args.device}")
+    print(f"Connecting as {entry.get('host') or platform.node()}")
+
+
+def chosen_devices(args):
+    """--device NAME, or every known device."""
+    known = registry.load()
+    if args.device and args.device not in known:
+        sys.exit(f"No device named {args.device}. Known: {', '.join(known) or 'none yet'}")
+    return [args.device] if args.device else list(known)
 
 
 async def cmd_status(args):
-    apps = registry.load()
-    if not apps:
+    names = chosen_devices(args)
+    if not any(registry.apps(n) for n in names):
         print("No apps installed through Marsign yet. Install one with: marsign.py install app.ipa")
-    rows = [[entry["name"], entry["version"], registry.describe(entry), bundle_id]
-            for bundle_id, entry in sorted(apps.items())]
+        return
+    rows = [[label(n) + entry["name"], entry["version"], registry.describe(entry), bundle_id]
+            for n in names for bundle_id, entry in sorted(registry.apps(n).items())]
     for line in columns(rows):
         print(line)
-    if any(registry.days_left(e) <= 0 for e in apps.values()):
+    if any(registry.days_left(e) <= 0 for n in names for e in registry.apps(n).values()):
         print("Expired apps no longer open; marsign.py refresh re-signs them.")
 
 
-async def refresh(due, udid):
+async def refresh(args, name, due):
     resigned, failed = [], []
-    async with device.connect(udid) as dev:
+    async with connect(args, name) as dev:
         for entry in due.values():
             ipa = registry.ipa_path(entry)
             if not ipa.is_file():
                 failed.append(f"{entry['name']}: stored .ipa missing, install it again")
                 continue
             try:
-                info = await sign_and_push(dev, ipa)
+                info = await sign_and_push(dev, ipa, name)
                 resigned.append((entry["name"], info["expires"]))
             except Exception as e:
                 failed.append(f"{entry['name']}: {e}")
     return resigned, failed
 
 
-async def cmd_refresh(args):
-    apps = registry.load()
+async def refresh_device(args, name):
+    """Re-signs what is due on one device and notifies; returns the problems, if any."""
+    apps = registry.apps(name)
     due = {b: e for b, e in apps.items() if args.force or registry.days_left(e) <= args.days}
-    print(f"[{datetime.now():%Y-%m-%d %H:%M}] {len(due)} of {len(apps)} {'app' if len(apps) == 1 else 'apps'} due for refresh")
-    if not apps:
-        print("No apps installed through Marsign yet. Install one with: marsign.py install app.ipa")
+    print(f"[{datetime.now():%Y-%m-%d %H:%M}] {label(name)}{len(due)} of {len(apps)} {'app' if len(apps) == 1 else 'apps'} due for refresh")
     if not due:
         if apps:
             entry = min(apps.values(), key=registry.days_left)
             print(f"Next: {entry['name']} ({registry.describe(entry)}); re-signed at {args.days:g} {'day' if args.days == 1 else 'days'} or less")
-        return
+        return []
+    who = name if several_devices() else None
     try:
-        resigned, failed = await refresh(due, args.udid)
-    except device.DeviceNotFound:
-        notify.report(unreachable=[(e["name"], registry.describe(e)) for e in due.values()],
-                      days_left=min(registry.days_left(e) for e in due.values()))
-        raise
+        resigned, failed = await refresh(args, name, due)
+    except device.DeviceNotFound as e:
+        notify.report(device=who, unreachable=[(a["name"], registry.describe(a)) for a in due.values()],
+                      days_left=min(registry.days_left(a) for a in due.values()))
+        return [str(e)]
     except Exception as e:
-        notify.report(failed=[f"{type(e).__name__}: {e}"])
-        raise
-    notify.report(resigned=resigned, failed=failed)
-    if failed:
-        sys.exit("Refresh failed for:\n  " + "\n  ".join(failed))
+        notify.report(device=who, failed=[f"{type(e).__name__}: {e}"])
+        return [f"{label(name)}{type(e).__name__}: {e}"]
+    notify.report(device=who, resigned=resigned, failed=failed)
+    return [label(name) + f for f in failed]
+
+
+async def cmd_refresh(args):
+    names = chosen_devices(args)
+    if not any(registry.apps(n) for n in names):
+        print(f"[{datetime.now():%Y-%m-%d %H:%M}] 0 of 0 apps due for refresh")
+        print("No apps installed through Marsign yet. Install one with: marsign.py install app.ipa")
+        return
+    problems = [p for n in names for p in await refresh_device(args, n)]
+    if problems:
+        sys.exit("Refresh failed for:\n  " + "\n  ".join(problems))
 
 
 async def cmd_uninstall(args):
-    entry = registry.load().get(args.bundle_id)
+    entry = registry.apps(args.device).get(args.bundle_id)
     name = f"{entry['name']} ({args.bundle_id})" if entry else args.bundle_id
     if not args.yes:
         if not sys.stdin.isatty():
             sys.exit(f"Not removed: add --yes to remove {name} without asking.")
-        answer = input(f"Remove {name} and its data from the iPhone? This can't be undone. [y/N] ")
+        answer = input(f"Remove {name} and its data from {args.device}'s iPhone? This can't be undone. [y/N] ")
         if answer.strip().lower() not in ("y", "yes"):
             sys.exit("Not removed")
-    async with device.connect(args.udid) as dev:
+    async with connect(args, args.device) as dev:
         async with InstallationProxyService(lockdown=dev) as proxy:
             await proxy.uninstall(args.bundle_id)
-    registry.forget(args.bundle_id)
+    registry.forget(args.device, args.bundle_id)
     print(f"Removed {name}")
 
 
@@ -311,33 +384,42 @@ def build_parser():
         p.add_argument("--profile", help="use this provisioning profile instead of your Apple ID")
         p.add_argument("--password", default="", help="password for --p12")
 
+    def device_arg(p, every=False):
+        p.add_argument("--device", default=None if every else registry.DEFAULT_DEVICE, metavar="NAME",
+                       help="iPhone by name (default: every device)" if every else
+                       f"iPhone by name, e.g. giuliana (default: {registry.DEFAULT_DEVICE})")
+
     login = sub.add_parser("login", help="sign in with your Apple ID")
-    login.add_argument("email", nargs="?", help="Apple ID email (asked when left out)")
+    login.add_argument("email", nargs="?", help="Apple ID email (default: the last one signed in, else asked)")
     login.add_argument("--no-save", action="store_true", help="don't save the password in the keyring")
     install = sub.add_parser("install", help="sign with your Apple ID and install an .ipa")
     install.add_argument("ipa", help=".ipa file to install")
     install.add_argument("--unsigned-ok", action="store_true", help="install the .ipa as-is")
     signing_args(install)
-    sub.add_parser("status", help="show apps installed through Marsign and days left")
+    device_arg(install)
+    device_arg(sub.add_parser("status", help="show apps installed through Marsign and days left"), every=True)
     refresh_cmd = sub.add_parser("refresh", help="re-sign and reinstall apps close to expiring")
+    device_arg(refresh_cmd, every=True)
     refresh_cmd.add_argument("--days", type=float, default=3, help="refresh apps with this many days left or fewer")
     refresh_cmd.add_argument("--force", action="store_true", help="refresh every app now")
 
-    sub.add_parser("pair-wifi", help="create the Wi-Fi pairing record (once, over USB)")
+    device_arg(sub.add_parser("pair-wifi", help="create the Wi-Fi pairing record (once, over USB)"))
     pairing = sub.add_parser("import-pairing", help="use a Wi-Fi pairing record made on another machine")
     pairing.add_argument("record", help="remote_<udid>.plist made by pair-wifi")
     pairing.add_argument("--host", help="hostname of the machine that ran pair-wifi")
+    device_arg(pairing)
     sub.add_parser("save-password", help="save the Apple ID password for the daily check")
     schedule = sub.add_parser("schedule", help="re-sign every day with a systemd timer (the daily check)")
     schedule.add_argument("--time", default="03:00", help="daily check time, HH:MM")
     sub.add_parser("unschedule", help="remove the daily check")
     sub.add_parser("notify-test", help="send a test notification to Home Assistant")
 
-    sub.add_parser("devices", help="show the iPhone over USB, or over Wi-Fi when unplugged")
-    sub.add_parser("apps", help="list installed user apps")
+    sub.add_parser("devices", help="show iPhones over USB, or over Wi-Fi when unplugged")
+    device_arg(sub.add_parser("apps", help="list installed user apps"))
     uninstall = sub.add_parser("uninstall", help="remove an app from the iPhone")
     uninstall.add_argument("bundle_id", help="bundle ID, as shown by status or apps")
     uninstall.add_argument("--yes", action="store_true", help="don't ask before removing")
+    device_arg(uninstall)
     sub.add_parser("logout", help="forget the saved Apple session")
 
     profile = sub.add_parser("profile", help="show what a provisioning profile allows")
